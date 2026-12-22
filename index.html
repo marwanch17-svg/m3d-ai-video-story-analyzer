@@ -1534,82 +1534,79 @@
             async extract(videoEl, durationSec) {
                 const grid = document.getElementById('extracted-frames-grid');
                 const statusEl = document.getElementById('frame-extract-status');
-                if (!grid) return;
+                if (!grid || !videoEl || !Number.isFinite(durationSec) || durationSec <= 0) {
+                    throw new Error('Video tidak siap untuk ekstraksi frame.');
+                }
 
-                grid.innerHTML = `<div class="col-span-4 text-[11px] text-zinc-400 py-2">Mengekstrak keyframe & telemetri visual video...</div>`;
-
+                grid.innerHTML = `<div class="col-span-4 text-[11px] text-zinc-400 py-2">Mengekstrak frame video...</div>`;
                 const canvas = document.createElement('canvas');
-                canvas.width = 320;
-                canvas.height = 180;
-                const ctx = canvas.getContext('2d');
+                const maxSide = 480;
+                const ratio = (videoEl.videoWidth || 16) / (videoEl.videoHeight || 9);
+                canvas.width = ratio >= 1 ? maxSide : Math.max(240, Math.round(maxSide * ratio));
+                canvas.height = ratio >= 1 ? Math.max(240, Math.round(maxSide / ratio)) : maxSide;
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (!ctx) throw new Error('Canvas tidak dapat digunakan pada browser ini.');
+
+                // Ambil 8-12 titik waktu yang tersebar merata, bukan hanya lima frame.
+                const frameCount = Math.min(12, Math.max(8, Math.ceil(durationSec / 5)));
                 const frames = [];
+                const originalTime = videoEl.currentTime || 0;
 
-                const analyzeFrameVisuals = () => {
-                    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-                    let rSum = 0, gSum = 0, bSum = 0, count = 0;
-                    for (let p = 0; p < imgData.length; p += 16) {
-                        rSum += imgData[p];
-                        gSum += imgData[p + 1];
-                        bSum += imgData[p + 2];
-                        count++;
-                    }
-                    const avgR = Math.round(rSum / count);
-                    const avgG = Math.round(gSum / count);
-                    const avgB = Math.round(bSum / count);
-                    const brightness = Math.round((avgR * 0.299 + avgG * 0.587 + avgB * 0.114));
-                    const tone = avgR > avgB + 18 ? 'Warm Golden / Hangat'
-                        : avgB > avgR + 18 ? 'Cool Blue / Sinematik Dingin'
-                        : 'Natural Balanced Tone';
-                    const lightDesc = brightness < 75 ? 'Low-Key Moody / Gelap Dramatis'
-                        : brightness > 165 ? 'High-Key Bright / Terang Alami'
-                        : 'Mid-Tone Balanced Lighting';
-                    return { brightness, tone, lightDesc };
-                };
-
-                const grabFrame = (sec) => new Promise((resolve) => {
-                    const timeout = setTimeout(() => resolve(null), 1500);
-                    videoEl.onseeked = () => {
-                        clearTimeout(timeout);
+                const seekAndCapture = (sec) => new Promise((resolve, reject) => {
+                    let settled = false;
+                    const cleanup = () => {
+                        clearTimeout(timer);
+                        videoEl.removeEventListener('seeked', onSeeked);
+                        videoEl.removeEventListener('error', onError);
+                    };
+                    const finish = (value, error) => {
+                        if (settled) return;
+                        settled = true;
+                        cleanup();
+                        error ? reject(error) : resolve(value);
+                    };
+                    const onError = () => finish(null, new Error('Gagal membaca frame video.'));
+                    const onSeeked = () => {
                         try {
                             ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
-                            const telemetry = analyzeFrameVisuals();
-                            resolve({
-                                sec,
-                                dataUrl: canvas.toDataURL('image/jpeg', 0.75),
-                                ...telemetry
-                            });
-                        } catch (e) {
-                            resolve(null);
-                        }
+                            const dataUrl = canvas.toDataURL('image/jpeg', 0.58);
+                            finish({ sec, dataUrl });
+                        } catch (err) { finish(null, err); }
                     };
+                    const timer = setTimeout(() => finish(null), 5000);
+                    videoEl.addEventListener('seeked', onSeeked, { once: true });
+                    videoEl.addEventListener('error', onError, { once: true });
                     try {
-                        videoEl.currentTime = Math.min(Math.max(0.2, sec), Math.max(0.5, durationSec - 0.2));
-                    } catch (e) {
-                        clearTimeout(timeout);
-                        resolve(null);
-                    }
+                        videoEl.currentTime = Math.min(Math.max(0.1, sec), Math.max(0.1, durationSec - 0.1));
+                    } catch (err) { finish(null, err); }
                 });
 
-                for (let i = 1; i <= 5; i++) {
-                    const targetSec = (durationSec / 6) * i;
-                    const frame = await grabFrame(targetSec);
-                    if (frame) frames.push(frame);
+                for (let i = 0; i < frameCount; i++) {
+                    const targetSec = durationSec * ((i + 0.5) / frameCount);
+                    try {
+                        const frame = await seekAndCapture(targetSec);
+                        if (frame) frames.push(frame);
+                    } catch (err) { console.warn('Frame dilewati:', err); }
+                    if (statusEl) statusEl.textContent = `Mengekstrak ${frames.length}/${frameCount} frame...`;
                 }
 
-                try { videoEl.currentTime = 0; } catch (e) {}
+                try { videoEl.currentTime = originalTime; } catch (_) {}
+                if (frames.length < 3) {
+                    AppState.extractedFrames = [];
+                    if (statusEl) statusEl.textContent = 'Ekstraksi frame gagal';
+                    grid.innerHTML = `<div class="col-span-4 text-[11px] text-rose-400 py-2">Frame video tidak cukup terbaca. Coba unggah ulang video MP4.</div>`;
+                    throw new Error('Tidak cukup frame video yang berhasil diekstrak.');
+                }
+
                 AppState.extractedFrames = frames;
-                statusEl.textContent = `${frames.length} frames & visual telemetry extracted`;
-
-                if (frames.length > 0) {
-                    grid.innerHTML = frames.map(f => `
-                        <div class="relative aspect-video rounded-lg overflow-hidden border border-studio-border bg-zinc-900">
-                            <img src="${f.dataUrl}" alt="Keyframe" class="w-full h-full object-cover">
-                            <span class="absolute bottom-1 right-1 text-[9px] font-mono bg-black/80 text-white px-1 rounded">${f.sec.toFixed(1)}s</span>
-                        </div>
-                    `).join('');
-                } else {
-                    grid.innerHTML = `<div class="col-span-4 text-[11px] text-zinc-500">Ekstraksi frame dilewati (video tetap siap dianalisis).</div>`;
-                }
+                if (statusEl) statusEl.textContent = `${frames.length} keyframe siap dianalisis AI`;
+                grid.innerHTML = frames.map(f => `
+                    <div class="relative aspect-video rounded-lg overflow-hidden border border-studio-border bg-zinc-900">
+                        <img src="${f.dataUrl}" alt="Keyframe video" class="w-full h-full object-cover">
+                        <span class="absolute bottom-1 right-1 text-[9px] font-mono bg-black/80 text-white px-1 rounded">${f.sec.toFixed(1)}s</span>
+                    </div>
+                `).join('');
+                return frames;
             }
         };
 
@@ -1761,99 +1758,83 @@
 
         const VideoAnalysisModule = {
             async runAnalysis() {
-                if (!AppState.project.videoMeta) {
-                    UI.toast('Silakan unggah video atau klik "Load Sample Video (Demo)" terlebih dahulu.', 'error');
+                const videoMeta = AppState.project.videoMeta;
+                if (!videoMeta) {
+                    UI.toast('Silakan unggah video asli terlebih dahulu.', 'error');
+                    return;
+                }
+                if (videoMeta.isSample) {
+                    UI.toast('Video contoh hanya untuk demo tampilan. Unggah video asli agar AI dapat menganalisis isinya.', 'info');
+                    return;
+                }
+                if (!Array.isArray(AppState.extractedFrames) || AppState.extractedFrames.length < 3) {
+                    UI.toast('Frame video belum siap. Hapus video lalu unggah kembali.', 'error');
                     return;
                 }
 
                 const btn = document.getElementById('btn-run-analysis');
-                const oldHtml = btn.innerHTML;
-                btn.disabled = true;
-                btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Menganalisis Isi Video...</span>`;
-                if (window.lucide) lucide.createIcons();
+                const oldHtml = btn ? btn.innerHTML : '';
+                if (btn) {
+                    btn.disabled = true;
+                    btn.innerHTML = `<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i><span>Menganalisis Isi Video...</span>`;
+                    if (window.lucide) lucide.createIcons();
+                }
 
-                const activeKey = AppState.globalSettings.geminiApiKey || runtimeApiKey;
-                const topicHint = document.getElementById('video-topic-hint')?.value?.trim() || '';
-                const title = AppState.project.title;
-                const videoMeta = AppState.project.videoMeta;
+                try {
+                    const topicHint = document.getElementById('video-topic-hint')?.value?.trim() || '';
+                    const payload = {
+                        title: AppState.project.title || videoMeta.name || 'Video Referensi',
+                        topicHint,
+                        videoMeta: {
+                            name: videoMeta.name || 'video',
+                            duration: videoMeta.duration || '',
+                            durationSec: videoMeta.durationSec || 0,
+                            resolution: videoMeta.resolution || ''
+                        },
+                        frames: AppState.extractedFrames.map(f => ({
+                            sec: Number(f.sec),
+                            dataUrl: f.dataUrl
+                        }))
+                    };
 
-                let result = null;
-
-                // Multimodal Vision Analysis using extracted video keyframes
-                if (AppState.extractedFrames.length > 0 && !videoMeta.isSample) {
-                    try {
-                        const parts = [{
-                            text: `Kamu adalah analis film & video profesional. Amati DENGAN TELITI semua gambar keyframe yang diekstrak dari video berjudul "${title}" (file: ${videoMeta.name}, durasi: ${videoMeta.duration}, resolusi: ${videoMeta.resolution}) ${topicHint ? `(konteks pengguna: ${topicHint})` : ''}.
-Jelaskan APA YANG BENAR-BENAR TERLIHAT di dalam gambar keyframe video tersebut (subjek/orang/hewan/objek asli, pakaian asli, latar lokasi asli, pencahayaan asli, aksi nyata). JANGAN mengarang cerita stasiun kereta jika tidak ada di gambar!
-Kembalikan HANYA JSON valid dalam Bahasa Indonesia dengan struktur:
-{
-  "overview": { "summary": "", "mainTheme": "", "genre": "", "mood": "", "storyMessage": "" },
-  "sceneBreakdown": [ { "sceneNumber": 1, "timestamp": "", "visualDescription": "", "action": "", "characters": "", "emotion": "", "location": "" } ],
-  "characterAnalysis": { "appearance": "", "clothing": "", "facialExpression": "", "bodyLanguage": "", "characterRole": "", "relationship": "" },
-  "cinematicAnalysis": { "cameraShot": "", "cameraAngle": "", "cameraMovement": "", "lighting": "", "composition": "", "atmosphere": "", "visualStyle": "" },
-  "emotionAnalysis": { "progression": "", "changes": "", "peak": "" },
-  "storyDNA": { "mainCharacter": "", "goal": "", "conflict": "", "obstacle": "", "emotionalJourney": "", "climax": "", "resolution": "", "moralMessage": "", "coreStoryConcept": "" }
-}`
-                        }];
-
-                        AppState.extractedFrames.forEach((f, idx) => {
-                            const b64 = f.dataUrl.split(',')[1];
-                            if (b64) {
-                                parts.push({ text: `Keyframe #${idx + 1} pada detik ${f.sec.toFixed(1)}s:` });
-                                parts.push({ inlineData: { mimeType: 'image/jpeg', data: b64 } });
-                            }
-                        });
-
-                        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${activeKey}`, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                contents: [{ parts }],
-                                generationConfig: { responseMimeType: 'application/json' }
-                            })
-                        });
-
-                        if (res.ok) {
-                            const data = await res.json();
-                            const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-                            const parsed = JSON.parse(rawText);
-                            if (parsed.storyDNA && parsed.overview) {
-                                // Attach extracted frame thumbnails to sceneBreakdown
-                                if (Array.isArray(parsed.sceneBreakdown)) {
-                                    parsed.sceneBreakdown.forEach((sc, i) => {
-                                        sc.frameThumb = AppState.extractedFrames[i]?.dataUrl || null;
-                                    });
-                                }
-                                result = {
-                                    isDemo: false,
-                                    engineLabel: 'GEMINI AI MULTIMODAL VISION ANALYSIS (VIDEO ASLI)',
-                                    ...parsed
-                                };
-                            }
-                        }
-                    } catch (e) {
-                        console.warn('Menggunakan analisis telemetri visual lokal:', e);
+                    const response = await fetch('/api/analyze', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    const body = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        throw new Error(body.error || `Server analisis gagal (HTTP ${response.status}).`);
                     }
+                    if (!body.analysis || !body.analysis.overview || !body.analysis.storyDNA || !Array.isArray(body.analysis.sceneBreakdown)) {
+                        throw new Error('Hasil AI tidak lengkap. Silakan ulangi analisis.');
+                    }
+
+                    const parsed = body.analysis;
+                    parsed.sceneBreakdown.forEach((scene, i) => {
+                        scene.frameThumb = AppState.extractedFrames[i]?.dataUrl || null;
+                    });
+                    parsed.isDemo = false;
+                    parsed.engineLabel = `GEMINI AI VIDEO ANALYSIS • ${AppState.extractedFrames.length} KEYFRAMES`;
+                    AppState.project.analysis = parsed;
+                    AppState.project.selectedIdea = null;
+                    this.renderAnalysisResults();
+                    document.getElementById('nav-badge-analysis')?.classList.remove('hidden');
+
+                    // Ide cerita dibuat setelah analisis AI berhasil, bukan dari fallback demo.
+                    await StoryIdeaGenerator.generateIdeas(true);
+                    ProjectStorage.saveCurrentProject(true);
+                    UI.toast(`Analisis AI selesai untuk video "${videoMeta.name}".`, 'success');
+                } catch (error) {
+                    console.error('M3D video analysis error:', error);
+                    UI.toast(error.message || 'Analisis gagal. Periksa koneksi dan konfigurasi server.', 'error');
+                } finally {
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerHTML = oldHtml;
+                    }
+                    if (window.lucide) lucide.createIcons();
                 }
-
-                if (!result) {
-                    await new Promise(r => setTimeout(r, 500));
-                    result = StoryDNAModule.buildAdaptiveAnalysis(title, topicHint, videoMeta, AppState.extractedFrames);
-                }
-
-                AppState.project.analysis = result;
-                AppState.project.selectedIdea = null;
-                this.renderAnalysisResults();
-                document.getElementById('nav-badge-analysis')?.classList.remove('hidden');
-
-                // Auto-generate story ideas synced to the new video analysis
-                StoryIdeaGenerator.generateIdeas(true);
-                ProjectStorage.saveCurrentProject(true);
-
-                btn.disabled = false;
-                btn.innerHTML = oldHtml;
-                if (window.lucide) lucide.createIcons();
-                UI.toast(`Analisis selesai sesuai video "${videoMeta.name}"!`, 'success');
             },
 
             renderAnalysisResults() {
@@ -3131,16 +3112,20 @@ Kembalikan HANYA array JSON valid dengan format:
                 if (window.lucide) lucide.createIcons();
             },
 
-            updateEngineModeBadges() {
-                const hasKey = !!(AppState.globalSettings.geminiApiKey || runtimeApiKey);
-                const text = hasKey ? 'GEMINI AI CONNECTED' : 'DEMO MODE';
+            async updateEngineModeBadges() {
                 const sidebarBadge = document.getElementById('sidebar-mode-badge');
                 const analyzerPill = document.getElementById('analyzer-mode-pill');
                 const statMode = document.getElementById('stat-engine-mode');
-
+                let configured = false;
+                try {
+                    const response = await fetch('/api/analyze', { method: 'GET' });
+                    const status = await response.json();
+                    configured = response.ok && status.configured === true;
+                } catch (_) {}
+                const text = configured ? 'GEMINI AI SERVER READY' : 'SERVER API NOT CONFIGURED';
                 if (sidebarBadge) sidebarBadge.textContent = text;
                 if (analyzerPill) analyzerPill.textContent = text;
-                if (statMode) statMode.textContent = hasKey ? 'GEMINI AI ACTIVE' : 'DEMO MODE READY';
+                if (statMode) statMode.textContent = configured ? 'GEMINI AI SERVER ACTIVE' : 'ADD SERVER API KEY';
             },
 
             navigate(pageId) {
